@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Hook Render Watermark Canvas For New 河畔
 // @namespace    http://tampermonkey.net/
-// @version      2026.12.04
-// @description  通过hook转base64的filltext修改页面水印内容；支持压缩等级/跳过/智能模式（自动规避服务端二次压缩）
+// @version      2026.12.05
+// @description  通过hook转base64的filltext修改页面水印内容；支持最优大小（超阈值自动二分压缩至恰好小于阈值）与自定义压缩等级
 // @author       LHC
 // @match        https://river-side.cc/*
 // @license      GPL-3.0-or-later
@@ -26,12 +26,13 @@
      * ============================================================ */
     const CONFIG_KEY = 'rs_watermark_compress_cfg';
     // 实测：服务端会对超过约 1MB 的上传原图做二次压缩（尺寸减半 + 低质量基线重编码）
-    // smart 模式即为此设计：小图原图直传，大图压到守护线以内
+    // bestsize（最优大小）即为此设计：小于阈值原图直传，大于阈值用二分法
+    // 把质量参数逼近到“恰好小于阈值”，既保住最高画质又不触发服务端强压
     const DEFAULT_CFG = {
-        mode: 'smart',       // smart=小于阈值原图直传/大图按参数压缩；skip=一律原图直传；quality=一律按参数压缩
-        encodeQuality: 90,   // 对应 composer_media_optimization_image_encode_quality（1-100）
-        resizeTarget: 1920,  // 宽度超过该像素值时缩放到该值；0 = 不干预缩放
-        serverThreshold: 972800, // smart 模式直传阈值（字节，约 950KB，留出低于服务端约 1MB 触发线的余量）
+        mode: 'bestsize',    // bestsize=最优大小：≤阈值直传，>阈值二分压缩至恰好小于阈值；quality=一律按参数压缩
+        encodeQuality: 90,   // quality 模式的编码质量（1-100）
+        resizeTarget: 1920,  // 宽度超过该像素值时缩放到该值；0 = 默认1920
+        serverThreshold: 1022976, // 阈值（字节，999KB，低于服务端约 1MB 触发线）
     };
 
     function loadConfig() {
@@ -41,11 +42,9 @@
             try { cfg = JSON.parse(localStorage.getItem(CONFIG_KEY) || 'null'); } catch (e) {}
         }
         cfg = cfg || {};
-        // 旧版配置迁移：旧默认一直是 skipCompress=true，无法判断是否用户主动选择，
-        // 统一迁移到新默认 smart；曾主动关闭压缩（false）的迁移为 quality
-        if (!cfg.mode && typeof cfg.skipCompress === 'boolean') {
-            cfg.mode = cfg.skipCompress ? 'smart' : 'quality';
-        }
+        // 配置迁移：旧 smart/skip 已被 bestsize（最优大小）取代
+        if (cfg.mode === 'smart' || cfg.mode === 'skip') cfg.mode = 'bestsize';
+        if (!cfg.mode && typeof cfg.skipCompress === 'boolean') cfg.mode = 'bestsize';
         delete cfg.skipCompress;
         return Object.assign({}, DEFAULT_CFG, cfg);
     }
@@ -59,8 +58,6 @@
      * 二、压缩控制层 1：锁定 Discourse 站点设置（site-settings）
      *     用 getter 锁定属性，站点后续重置也会被覆盖
      * ============================================================ */
-    const HUGE = 2147483647; // 2^31-1，用于让阈值判断形同虚设
-
     function lockSetting(obj, key, value) {
         try {
             Object.defineProperty(obj, key, {
@@ -102,35 +99,23 @@
         const settings = findSiteSettings();
         if (!settings) return false;
 
-        const q = Number(cfg.encodeQuality);
-        const qualityOk = Number.isFinite(q) && q >= 1 && q <= 100;
         const rt = Number(cfg.resizeTarget);
         const resizeOk = Number.isFinite(rt) && rt > 0;
 
-        if (cfg.mode === 'skip') {
-            // 跳过压缩：关闭优化与转换，阈值抬到天文数字，任何图都不满足优化条件
-            lockSetting(settings, 'composer_media_optimization_image_enabled', false);
-            lockSetting(settings, 'composer_media_optimization_image_convert_enabled', false);
-            lockSetting(settings, 'composer_media_optimization_image_bytes_optimization_threshold', HUGE);
-            lockSetting(settings, 'composer_media_optimization_gif_conversion_threshold', HUGE);
-            lockSetting(settings, 'composer_media_optimization_image_resize_dimensions_threshold', HUGE);
-            lockSetting(settings, 'composer_media_optimization_image_resize_width_target', HUGE);
-            return true;
-        }
-
-        // smart / quality 模式：优化管线保持开启，按各自参数锁定
+        // bestsize / quality 模式：优化管线保持开启。
+        // bestsize 的实际决策（直传 or 二分压缩）全部在 Worker 拦截层完成，
+        // 这里只负责把站点自身的压缩参数接管为我们的默认值。
         lockSetting(settings, 'composer_media_optimization_image_enabled', true);
         lockSetting(settings, 'composer_media_optimization_image_convert_enabled', true);
-
-        // smart 模式下体积阈值由 Worker 拦截层按文件大小动态决定，这里先锁到正常默认
         lockSetting(settings, 'composer_media_optimization_image_bytes_optimization_threshold', 524288);
         lockSetting(settings, 'composer_media_optimization_gif_conversion_threshold', 512000);
-
         if (resizeOk) {
             lockSetting(settings, 'composer_media_optimization_image_resize_dimensions_threshold', rt);
             lockSetting(settings, 'composer_media_optimization_image_resize_width_target', rt);
         }
-        if (qualityOk) {
+
+        const q = Number(cfg.encodeQuality);
+        if (Number.isFinite(q) && q >= 1 && q <= 100) {
             // encode_quality 为 0 时站点会回退读 image_quality，两个一起锁
             lockSetting(settings, 'composer_media_optimization_image_encode_quality', q);
             lockSetting(settings, 'image_quality', q);
@@ -149,10 +134,11 @@
     })();
 
     /* ============================================================
-     * 三、压缩控制层 2：Worker postMessage 拦截（鲁棒层）
-     *     即使站点改了设置读取代码 / 改了设置名，只要
-     *     “主线程向压缩 Worker 发 convert 消息”这个结构不变，
-     *     本层仍能改写 encode_quality 或直接跳过压缩。
+     * 三、压缩控制层 2：Worker postMessage 拦截（核心执行层）
+     *     bestsize 流程：
+     *       1) 文件 ≤ 阈值 → 伪造 skipped 回执，原图直传
+     *       2) 文件 > 阈值 → 本地 canvas 二分搜索“恰好小于阈值的最高质量”，
+     *          用伪造 file 回执把结果送回站点上传流
      * ============================================================ */
     function patchWorkerInstance(worker) {
         if (worker.__rsPatched) return;
@@ -167,11 +153,12 @@
                     data.settings && typeof data.settings === 'object';
 
                 if (isConvertMsg) {
-                    const size = (data.file && data.file.byteLength) || data.originalFileSize || 0;
-                    const smallEnough = size > 0 && size <= cfg.serverThreshold;
+                    const buf = data.file; // ArrayBuffer（主线程已 transfer，所有权已转移）
+                    const size = (buf && buf.byteLength) || data.originalFileSize || 0;
+                    const threshold = Number(cfg.serverThreshold) || 1022976;
 
-                    if (cfg.mode === 'skip' || (cfg.mode === 'smart' && smallEnough)) {
-                        // 伪造 skipped 回执：主线程会保留原文件继续上传
+                    if (cfg.mode === 'bestsize' && size > 0 && size <= threshold) {
+                        // ≤ 阈值：伪造 skipped，主线程保留原文件继续上传
                         setTimeout(() => {
                             try {
                                 worker.dispatchEvent(new MessageEvent('message', {
@@ -182,7 +169,39 @@
                         return;
                     }
 
-                    // quality 模式或 smart 模式下的大图：按用户参数压缩
+                    // > 阈值（或 quality 模式）：本地二分压缩
+                    if (cfg.mode === 'bestsize') {
+                        bestSizeCompress(buf, data.fileName || 'image.jpg', threshold, cfg.resizeTarget).then((result) => {
+                            if (result) {
+                                // 伪造成功回执：与 Squoosh worker 的 file 消息结构一致
+                                setTimeout(() => {
+                                    try {
+                                        worker.dispatchEvent(new MessageEvent('message', {
+                                            data: {
+                                                type: 'file',
+                                                file: result.buffer,
+                                                fileName: result.fileName,
+                                                fileId: data.fileId,
+                                                outputType: 'image/jpeg',
+                                            },
+                                        }));
+                                    } catch (e) {}
+                                }, 0);
+                            } else {
+                                // 压缩失败（含 GIF 等不支持格式）：伪造 skipped 保底
+                                setTimeout(() => {
+                                    try {
+                                        worker.dispatchEvent(new MessageEvent('message', {
+                                            data: { type: 'skipped', fileId: data.fileId, fileName: data.fileName || '' },
+                                        }));
+                                    } catch (e) {}
+                                }, 0);
+                            }
+                        });
+                        return; // 不转发给真 worker，等本地压缩完成
+                    }
+
+                    // quality 模式：改写参数后走站点原生 Squoosh 管线
                     const q = Number(cfg.encodeQuality);
                     if (Number.isFinite(q) && q >= 1 && q <= 100) {
                         data.settings.encode_quality = q;
@@ -200,55 +219,114 @@
         };
     }
 
-    /* 兜底压缩器：不依赖站点任何代码结构，纯 canvas 实现。
-     * 用于 quality/smart 大图场景：万一站点后续改版导致 worker 路径失效，
-     * 在 File 对象进入上传流程前先做一轮可控压缩。 */
-    function canvasCompress(file, maxDim, quality) {
-        return new Promise((resolve) => {
+    /* 最优大小压缩器：预估 + 二分搜索恰好小于阈值的最高 JPEG 质量。
+     * 先用 1 张低质量探测图建立“质量→字节数”的粗略比例模型，
+     * 再由模型反推初始质量，最后二分收敛（一般 3-5 次编码即可命中）。 */
+    function bestSizeCompress(buffer, fileName, threshold, resizeTarget) {
+        return new Promise(async (resolve) => {
+            let cleanup = () => {};
             try {
-                if (!/^image\/(jpeg|png|webp)$/i.test(file.type)) return resolve(file);
-                const img = new Image();
-                const url = URL.createObjectURL(file);
-                img.onload = () => {
-                    try {
-                        URL.revokeObjectURL(url);
-                        const scale = Math.min(1, maxDim / Math.max(img.naturalWidth, img.naturalHeight));
-                        if (scale >= 1) return resolve(file); // 尺寸不超就不用走 canvas
-                        const c = document.createElement('canvas');
-                        c.width = Math.round(img.naturalWidth * scale);
-                        c.height = Math.round(img.naturalHeight * scale);
-                        const ctx = c.getContext('2d');
-                        ctx.drawImage(img, 0, 0, c.width, c.height);
-                        c.toBlob((blob) => {
-                            if (blob && blob.size < file.size) {
-                                resolve(new File([blob], file.name.replace(/\.[^.]+$/, '') + '.jpg', { type: 'image/jpeg' }));
-                            } else {
-                                resolve(file);
-                            }
-                        }, 'image/jpeg', quality / 100);
-                    } catch (e) { resolve(file); }
-                };
-                img.onerror = () => { URL.revokeObjectURL(url); resolve(file); };
-                img.src = url;
-            } catch (e) { resolve(file); }
+                const blob = new Blob([buffer]);
+                // GIF 走 convertAnimated 且转 WebP，canvas 无法保动画，直接放弃交由直传
+                if (/gif/i.test(fileName) || blob.size <= threshold) return resolve(null);
+
+                const bitmap = await createImageBitmap(blob);
+                cleanup = () => { try { bitmap.close && bitmap.close(); } catch (e) {} };
+                const maxDim = Math.max(bitmap.width, bitmap.height);
+                const rt = Number(resizeTarget);
+                const targetDim = (Number.isFinite(rt) && rt > 0) ? rt : 1920;
+                const scale = Math.min(1, targetDim / maxDim);
+
+                const canvas = document.createElement('canvas');
+                canvas.width = Math.max(1, Math.round(bitmap.width * scale));
+                canvas.height = Math.max(1, Math.round(bitmap.height * scale));
+                const ctx = canvas.getContext('2d');
+                ctx.drawImage(bitmap, 0, 0, canvas.width, canvas.height);
+                cleanup();
+
+                const encodeAt = (quality) => new Promise((res) => {
+                    try { canvas.toBlob(res, 'image/jpeg', quality); } catch (e) { res(null); }
+                });
+
+                // 第 0 步：探测。q=40 编码一次，建立字节数比例模型
+                let probe = await encodeAt(0.4);
+                if (!probe || probe.size === 0) return resolve(null);
+
+                // 比例模型：jpeg 字节数随质量近似单调递增，用探测点反推初值
+                // probeQ4Bytes / 0.4² ≈ 任意 q 下的字节数（经验系数），粗估后二分修正
+                let lo = 0.05, hi = 0.98, best = null;
+                const estQ = Math.sqrt(0.4 * 0.4 * threshold / probe.size); // 反解 q 使 est(q) = threshold
+                if (Number.isFinite(estQ) && estQ > 0.05 && estQ < 0.98) {
+                    // 用模型初值直接编码一次，可能一步命中
+                    const t = await encodeAt(estQ);
+                    if (t && t.size > 0 && t.size <= threshold) { best = t; lo = estQ; hi = 0.98; }
+                    else if (t && t.size > threshold) { hi = estQ; }
+                    else { lo = estQ; }
+                }
+
+                // 二分：在 [lo, hi] 内找 ≤ threshold 的最大质量
+                let iter = 0;
+                while (hi - lo > 0.02 && iter < 8) {
+                    iter++;
+                    const mid = (lo + hi) / 2;
+                    const t = await encodeAt(mid);
+                    if (t && t.size > 0 && t.size <= threshold) { best = t; lo = mid; }
+                    else { hi = mid; }
+                }
+
+                if (!best) {
+                    // 极端情况：q=0.05 仍超阈值 → 缩小尺寸再压一轮
+                    const c2 = document.createElement('canvas');
+                    const s2 = Math.sqrt(threshold / (probe.size || 1)) * 0.9;
+                    c2.width = Math.max(1, Math.round(canvas.width * Math.min(1, s2)));
+                    c2.height = Math.max(1, Math.round(canvas.height * Math.min(1, s2)));
+                    const ctx2 = c2.getContext('2d');
+                    ctx2.drawImage(canvas, 0, 0, c2.width, c2.height);
+                    const t = await new Promise((res) => { try { c2.toBlob(res, 'image/jpeg', 0.6); } catch (e) { res(null); } });
+                    if (t && t.size > 0 && t.size <= threshold) {
+                        best = t;
+                    } else {
+                        // 最终兜底：q=0.05 原尺寸
+                        best = await encodeAt(0.05);
+                    }
+                }
+
+                if (!best || best.size === 0 || best.size > threshold * 1.02) return resolve(null);
+
+                const baseName = (fileName || 'image').replace(/\.[^.]+$/, '');
+                const outBuf = await best.arrayBuffer();
+                resolve({ buffer: outBuf, fileName: baseName + '.jpg' });
+            } catch (e) {
+                try { cleanup(); } catch (e2) {}
+                resolve(null);
+            }
         });
     }
 
-    // 拦截 composer 文件选择入口，为 worker 失效场景提供最后兜底
+    /* 兜底压缩器：不依赖站点任何代码结构，纯 canvas 实现。
+     * worker 路径失效时，在文件进入上传流程前完成 bestsize 压缩。 */
+    async function fallbackCompress(file, cfg) {
+        if (file.size <= cfg.serverThreshold) return file; // 小图直传
+        const result = await bestSizeCompress(await file.arrayBuffer(), file.name,
+            Number(cfg.serverThreshold) || 1022976, cfg.resizeTarget);
+        if (result) return new File([result.buffer], result.fileName, { type: 'image/jpeg' });
+        return file;
+    }
+
+    // 拦截 composer 文件选择入口，为 worker 路径失效场景提供兜底
     function installFileInputFallback() {
         const hookChange = (input) => {
             if (!input || input.__rsHooked) return;
             try { input.__rsHooked = true; } catch (e) { return; }
             input.addEventListener('change', async () => {
                 const cfg = loadConfig();
-                if (cfg.mode === 'skip') return;
+                if (cfg.mode !== 'bestsize') return;
                 const files = input.files;
                 if (!files || !files.length) return;
                 const dt = new DataTransfer();
                 let changed = false;
                 for (const f of files) {
-                    if (cfg.mode === 'smart' && f.size <= cfg.serverThreshold) { dt.items.add(f); continue; }
-                    const out = await canvasCompress(f, cfg.resizeTarget || 1920, cfg.encodeQuality || 90);
+                    const out = await fallbackCompress(f, cfg);
                     dt.items.add(out);
                     if (out !== f) changed = true;
                 }
@@ -297,28 +375,27 @@
             <div class="__rs_cfg_row __rs_cfg_col __rs_cfg_mode">
                 <span>压缩模式</span>
                 <select id="__rs_cfg_mode">
-                    <option value="smart">智能（推荐）：小图原图直传，大图压到服务端阈值内</option>
-                    <option value="skip">跳过：一律原图直传（大图会被服务端强压）</option>
-                    <option value="quality">自定义：所有图片按下方参数压缩</option>
+                    <option value="bestsize">最优大小（推荐）：≤阈值原图直传，>阈值自动二分压缩至恰好小于阈值</option>
+                    <option value="quality">自定义：所有图片按下方质量参数压缩</option>
                 </select>
             </div>
-            <div class="__rs_cfg_row __rs_cfg_col">
-                <span>图片编码质量 encode_quality（1-100）</span>
+            <div class="__rs_cfg_row __rs_cfg_col" id="__rs_q_row">
+                <span>图片编码质量 encode_quality（1-100，仅自定义模式）</span>
                 <input type="number" id="__rs_cfg_quality" min="1" max="100" step="1">
             </div>
             <div class="__rs_cfg_row __rs_cfg_col">
-                <span>缩放目标宽度 resize_target（像素，超过才缩放，0=默认1920）</span>
+                <span>缩放目标宽度 resize_target（像素，超过才缩放，默认1920）</span>
                 <input type="number" id="__rs_cfg_resize" min="0" max="16384" step="1">
             </div>
             <div class="__rs_cfg_row __rs_cfg_col">
-                <span>智能模式直传阈值（字节，默认约950KB，低于服务端触发线）</span>
+                <span>直传阈值（字节，默认999KB=1022976，低于服务端约1MB触发线）</span>
                 <input type="number" id="__rs_cfg_server_th" min="10240" step="10240">
             </div>
             <div class="__rs_cfg_btns">
                 <button id="__rs_cfg_save">保存并立即生效</button>
                 <button id="__rs_cfg_reset">恢复默认</button>
             </div>
-            <div class="__rs_cfg_tip">实测服务端会对超约1MB的上传图强制减半重压缩；智能模式自动规避。设置对新上传图片立即生效，无需刷新页面。</div>
+            <div class="__rs_cfg_tip">最优大小：实测服务端对超约1MB的上传图强制减半重压缩，脚本把大图恰好压到阈值下以规避之。设置对新上传图片立即生效。</div>
         `;
         document.body.appendChild(panelEl);
 
@@ -346,19 +423,25 @@
         panelEl.appendChild(style);
 
         const $ = (id) => panelEl.querySelector('#' + id);
-        $('__rs_cfg_mode').value = cfg.mode;
+        const syncQualityRow = () => {
+            panelEl.querySelector('#__rs_q_row').style.display =
+                $('__rs_cfg_mode').value === 'quality' ? '' : 'none';
+        };
+        $('__rs_cfg_mode').value = cfg.mode === 'quality' ? 'quality' : 'bestsize';
         $('__rs_cfg_quality').value = cfg.encodeQuality;
         $('__rs_cfg_resize').value = cfg.resizeTarget;
         $('__rs_cfg_server_th').value = cfg.serverThreshold;
+        syncQualityRow();
+        $('__rs_cfg_mode').addEventListener('change', syncQualityRow);
 
         panelEl.querySelector('.__rs_cfg_close').addEventListener('click', closePanel);
 
         $('__rs_cfg_save').addEventListener('click', () => {
             const newCfg = {
-                mode: ['smart', 'skip', 'quality'].includes($('__rs_cfg_mode').value) ? $('__rs_cfg_mode').value : 'smart',
+                mode: $('__rs_cfg_mode').value === 'quality' ? 'quality' : 'bestsize',
                 encodeQuality: Math.min(100, Math.max(1, Number($('__rs_cfg_quality').value) || 90)),
                 resizeTarget: Math.min(16384, Math.max(0, Number($('__rs_cfg_resize').value) || 1920)),
-                serverThreshold: Math.max(10240, Number($('__rs_cfg_server_th').value) || 972800),
+                serverThreshold: Math.max(10240, Number($('__rs_cfg_server_th').value) || 1022976),
             };
             saveConfig(newCfg);
             const ok = applyCompressOverrides(); // 立即改写站点设置；Worker 层实时读配置
@@ -376,14 +459,15 @@
             $('__rs_cfg_quality').value = DEFAULT_CFG.encodeQuality;
             $('__rs_cfg_resize').value = DEFAULT_CFG.resizeTarget;
             $('__rs_cfg_server_th').value = DEFAULT_CFG.serverThreshold;
+            syncQualityRow();
             const tip = panelEl.querySelector('.__rs_cfg_tip');
-            tip.textContent = '✅ 已恢复默认（智能模式 / 质量90 / 缩放1920 / 阈值950KB）';
+            tip.textContent = '✅ 已恢复默认（最优大小 / 阈值999KB / 缩放1920）';
             tip.style.color = '#059669';
         });
     }
 
     if (typeof GM_registerMenuCommand === 'function') {
-        GM_registerMenuCommand('⚙️ 河畔脚本设置（压缩等级 / 跳过压缩）', openPanel);
+        GM_registerMenuCommand('⚙️ 河畔脚本设置（最优大小 / 压缩等级）', openPanel);
     }
 
     /* ============================================================
