@@ -20,9 +20,9 @@
      * ============================================================ */
     const CONFIG_KEY = 'rs_watermark_compress_cfg';
     const DEFAULT_CFG = {
-        skipCompress: false, // true = 完全跳过压缩，上传原图
+        skipCompress: true,  // true = 完全跳过压缩，上传原图（默认跳过）
         encodeQuality: 90,   // 对应 composer_media_optimization_image_encode_quality（1-100）
-        resizeTarget: 1920,  // 宽/高超过该像素值时缩放到该值；0 = 不干预缩放
+        resizeTarget: 0,     // 宽/高超过该像素值时缩放到该值；0 = 不干预缩放
     };
 
     function loadConfig() {
