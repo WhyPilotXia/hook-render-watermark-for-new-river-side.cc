@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Hook Render Watermark Canvas For New 河畔
 // @namespace    http://tampermonkey.net/
-// @version      2026.12.02
+// @version      2026.12.03
 // @description  通过hook转base64的filltext修改页面水印内容；支持自定义图片压缩等级（encode_quality）及跳过压缩
 // @author       LHC
 // @match        https://river-side.cc/*
@@ -15,14 +15,20 @@
 (function () {
     'use strict';
 
+    /* 关键修复：带 @grant 的 Tampermonkey 脚本运行在隔离沙箱世界，
+     * 普通 window 只是沙箱副本，改 window.Worker / 站点设置 / canvas 原型
+     * 页面主世界全都看不见，压缩照旧发生。
+     * 所有 hook 必须挂到 unsafeWindow（页面真实全局对象）上。 */
+    const pageWin = (typeof unsafeWindow !== 'undefined') ? unsafeWindow : window;
+
     /* ============================================================
      * 一、配置存储（GM 优先，localStorage 兜底）
      * ============================================================ */
     const CONFIG_KEY = 'rs_watermark_compress_cfg';
     const DEFAULT_CFG = {
         skipCompress: true,  // true = 完全跳过压缩，上传原图（默认跳过）
-        encodeQuality: 90,   // 对应 composer_media_optimization_image_encode_quality（1-100）
-        resizeTarget: 0,     // 宽/高超过该像素值时缩放到该值；0 = 不干预缩放
+        encodeQuality: 100,   // 对应 composer_media_optimization_image_encode_quality（1-100）
+        resizeTarget: 16384,     // 宽/高超过该像素值时缩放到该值；0 = 不干预缩放
     };
 
     function loadConfig() {
@@ -59,9 +65,9 @@
     }
 
     function findSiteSettings() {
-        // 常规入口：Discourse 暴露的应用容器
+        // 常规入口：Discourse 暴露的应用容器（必须在页面主世界查找）
         try {
-            const app = window.Discourse;
+            const app = pageWin.Discourse;
             if (app && app.__container__) {
                 const s = app.__container__.lookup('service:site-settings');
                 if (s) return s;
@@ -71,7 +77,7 @@
         try {
             const names = ['emberApplication', 'EmberENV'];
             for (const n of names) {
-                const app = window[n];
+                const app = pageWin[n];
                 if (app && app.__container__) {
                     const s = app.__container__.lookup('service:site-settings');
                     if (s) return s;
@@ -176,7 +182,7 @@
         };
     }
 
-    const OriginalWorker = window.Worker;
+    const OriginalWorker = pageWin.Worker;
     if (OriginalWorker) {
         const PatchedWorker = function (scriptURL, options) {
             const w = new OriginalWorker(scriptURL, options);
@@ -184,7 +190,7 @@
             return w;
         };
         try { PatchedWorker.prototype = OriginalWorker.prototype; } catch (e) {}
-        try { Object.defineProperty(window, 'Worker', { value: PatchedWorker, writable: true, configurable: true }); } catch (e) {}
+        try { Object.defineProperty(pageWin, 'Worker', { value: PatchedWorker, writable: true, configurable: true }); } catch (e) {}
     }
 
     /* ============================================================
@@ -291,9 +297,10 @@
      * ============================================================ */
 
     // 方法1Hook ToDataURL对该网站无效，弃用
-    const originalToDataURL = HTMLCanvasElement.prototype.toDataURL;
+    const PageCanvas = pageWin.HTMLCanvasElement;
+    const originalToDataURL = PageCanvas.prototype.toDataURL;
 
-    HTMLCanvasElement.prototype.toDataURL = function (...args) {
+    PageCanvas.prototype.toDataURL = function (...args) {
         try {
             // 获取 canvas 上保存的数据
             // 我们用 __wmData 暂存要覆盖的数据
@@ -312,8 +319,8 @@
     };
 
     // 拦截渲染函数调用，把数据挂到 canvas 上
-    const originalGetContext = HTMLCanvasElement.prototype.getContext;
-    HTMLCanvasElement.prototype.getContext = function (type, ...args) {
+    const originalGetContext = PageCanvas.prototype.getContext;
+    PageCanvas.prototype.getContext = function (type, ...args) {
         const ctx = originalGetContext.apply(this, [type, ...args]);
         if (type === "2d") {
             // 给 fillText 方法加个 hook
@@ -330,7 +337,7 @@
                     } else if (text.match(/\d{5}/)) {
                         text = "114514"; // 用户ID,为数字，走下面else
                     } else {
-                        if (text === window.username || text.length < 30) text = "system"; // 用户名
+                        if (text === pageWin.username || text.length < 30) text = "system"; // 用户名
                     }
                 } else {
                     text = "114514"; // 用户ID
